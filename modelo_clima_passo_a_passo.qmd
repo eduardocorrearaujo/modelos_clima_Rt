@@ -1,0 +1,190 @@
+---
+title: "modelo_clima_v1"
+format: html
+editor: visual
+---
+
+Import packages
+
+```{r}
+
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(Hmisc)
+source("parameters/ctree_aux_fun.R")
+
+```
+
+carregando os dados:
+
+```{r}
+state <- 'PR'
+
+df_dengue = read_parquet("~/Documentos/load_infodengue_data/data/cases/PR_dengue.parquet")
+
+head(df_dengue)
+```
+
+```{r}
+print(min(df_dengue$Rt))
+print(max(df_dengue$Rt))
+
+df_rt_b1 = df_dengue %>% filter(Rt>1) 
+
+ggplot(df_rt_b1, aes(x = p_rt1)) +
+  geom_histogram(na.rm = TRUE)
+```
+
+```{r}
+
+df_rt_l1 = df_dengue %>% filter(Rt>=1) 
+
+ggplot(df_rt_l1, aes(x = p_rt1)) +
+  geom_histogram(na.rm = TRUE)
+```
+
+```{r}
+
+df_clima = read_parquet("~/Documentos/load_infodengue_data/data/climate/PR_climate.parquet")
+
+head(df_clima)
+```
+
+Geocode:
+
+```{r}
+geocode = 4108304
+```
+
+Filter:
+
+```{r}
+
+
+df_d_f <- df_dengue %>% filter(municipio_geocodigo== geocode) %>% select('data_iniSE', 'SE', 'p_rt1', 'Rt')
+
+df_d_f$Rt1 <- factor(df_d_f$Rt > 1 ,labels = c("Rt<=1", "Rt>1"))
+
+head(df_d_f)
+```
+
+```{r}
+
+df_c_f <- df_clima %>% filter(geocode== geocode) %>%
+  group_by(epiweek) %>%
+  summarise(
+    temp_max = mean(temp_max, na.rm = TRUE),
+    umid_max = mean(umid_max, na.rm = TRUE),
+    temp_med = mean(temp_med, na.rm = TRUE),
+    umid_med = mean(umid_med, na.rm = TRUE),
+    temp_min= mean(temp_min, na.rm = TRUE),
+    umid_min = mean(umid_min, na.rm = TRUE),
+    precip_tot = sum(precip_tot, na.rm = TRUE)
+
+  )%>% rename(SE = epiweek)
+
+head(df_c_f)
+```
+
+Merge das tabelas:
+
+```{r}
+df_m <- left_join(df_d_f, df_c_f,  by = "SE")
+
+head(df_m)
+
+```
+
+```{r}
+
+df_model <- df_m %>%
+      mutate(temp_min = round(temp_min,1),
+             temp_med = round(temp_med,1),
+             temp_max = round(temp_max,1),
+             umid_min = round(umid_min,1),
+             umid_med = round(umid_med,1),
+             umid_max = round(umid_max,1),
+             temp_min_1 = lag(temp_min, 1),
+             temp_max_1 = lag(temp_max, 1),
+             umid_min_1 = lag(umid_min, 1),
+             umid_max_1 = lag(umid_max, 1),
+             temp_min_2 = lag(temp_min, 2),
+             temp_max_2 = lag(temp_max, 2),
+             umid_min_2 = lag(umid_min, 2),
+             umid_max_2 = lag(umid_max, 2),
+             temp_min_3 = lag(temp_min, 3),
+             temp_max_3 = lag(temp_max, 3),
+             umid_min_3 = lag(umid_min, 3),
+             umid_max_3 = lag(umid_max, 3))
+
+head(df_model)
+
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
+
+```{r}
+tree.c <- ctree(
+        Rt1 ~ temp_min_1 + temp_min_2 + temp_min_3 + 
+          temp_max_1 + temp_max_2 + temp_max_3 +
+          umid_min_1 + umid_min_2 + umid_min_3 +
+          umid_max_1 + umid_max_2 + umid_max_3, 
+        control = ctree_control(maxdepth = 3),
+        data = df_model)
+
+tree.c
+```
+
+```{r}
+
+plot(tree.c)
+```
+
+```{r}
+nid <- nodeids(tree.c) # all nodes
+nid
+
+```
+
+```{r}
+probs <- do.call("rbind", nodeapply(tree.c, nodeids(tree.c), probs_and_n, 
+                                            by_node = FALSE)) # extrai a prob de Rt1 de cada no terminal
+probs
+```
+
+dd
+
+```{r}
+pred <- as.data.frame(probs[nid, ])
+pred
+```
+
+```{r}
+        
+receptividade <- data.frame(nid, probRt1 = pred[,2], n = pred[,3])
+
+receptividade
+```
+
+```{r}
+
+rules <- partykit:::.list.rules.party(tree.c)
+
+rules
+```
+
+```{r}
+terminais <- as.numeric(names(rules))
+receptividade$terminal <- 0
+receptividade$terminal[terminais] <- 1
+receptividade$regra <- NA
+receptividade$regra[receptividade$terminal == 1] <- rules
+receptividade <- receptividade %>% 
+          filter(!is.na(regra)) %>%
+          arrange(desc(probRt1)) 
+
+receptividade
+```

@@ -1,0 +1,355 @@
+---
+title: "modelo_clima_analises"
+format: html
+editor: visual
+---
+
+## Import packages
+
+```{r}
+
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(Hmisc)
+library(xgboost)
+library(lightgbm)
+library(caret)
+
+source("clima_model_func.R")
+
+
+```
+
+Load data:
+
+```         
+```
+
+```{r}
+uf <- "SC"
+geocode <- 4205407
+
+
+dados <- load_data_uf(uf)
+
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+df_c_ref <- dados$clima_ref
+
+df_model <- build_df_model_up(df_dengue, df_clima, df_c_ref, geocode)
+
+head(df_model)
+
+```
+
+```{r}
+colnames(df_model)
+```
+
+features \<- c("temp_min_1", "temp_min_2", "temp_min_3", "temp_min_4",
+
+"temp_med_1", "temp_med_2", "temp_med_3", "temp_med_4", "temp_max_1",
+
+"temp_max_2","temp_max_3", "temp_max_4", "temp_amp_1", "temp_amp_2", "temp_amp_3", "temp_amp_4", "umid_min_1", "umid_min_2","umid_min_3","umid_min_4", "umid_med_1", "umid_med_2","umid_med_3", "umid_med_4","umid_max_1","umid_max_2", "umid_max_3", "umid_max_4", "umid_amp_1","umid_amp_2", "umid_amp_3", "umid_amp_4", "diff_temp_min_1", "diff_temp_min_2", "diff_temp_min_3", "diff_temp_min_4", "diff_umid_min_1", "diff_umid_min_2", "diff_umid_min_3", "diff_umid_min_4", "mean_temp_min", "mean_temp_max", "mean_temp_amp","mean_umid_min","mean_umid_max","mean_umid_amp","thr_temp", "thr_umid", "week")
+
+```{r}
+features <- c("temp_min_1", "temp_min_2", "temp_min_3", "temp_min_4", 
+"temp_med_1", "temp_med_2", "temp_med_3", "temp_med_4", "temp_max_1",
+"temp_max_2","temp_max_3", "temp_max_4", "temp_amp_1", "temp_amp_2", "temp_amp_3",      "temp_amp_4", "umid_min_1", "umid_min_2","umid_min_3","umid_min_4", "umid_med_1",      "umid_med_2","umid_med_3", "umid_med_4","umid_max_1","umid_max_2", "umid_max_3",  "umid_max_4", "umid_amp_1","umid_amp_2", "umid_amp_3", "umid_amp_4", "diff_temp_min_1", "diff_temp_min_2", "diff_temp_min_3", "diff_temp_min_4", "diff_umid_min_1", "diff_umid_min_2", "diff_umid_min_3", "diff_umid_min_4", "mean_temp_min",   "mean_temp_max", "mean_temp_amp","mean_umid_min","mean_umid_max","mean_umid_amp","thr_temp", "thr_umid", "week")
+```
+
+```{r}
+hist(df_model$thr_umid)
+```
+
+```{r}
+get_glm_vars <- function(
+    df_dengue,
+    df_clima,
+    g,
+    features,
+    prop, cut_corr = FALSE
+){
+  
+  # --- build dataset ---
+  df_model <- build_df_model_up(df_dengue, df_clima, g) %>%
+    dplyr::arrange(SE) %>%
+    tidyr::drop_na()
+  
+  # evita casos pequenos
+  if (nrow(df_model) < 50) {
+    return(NULL)
+  }
+  
+  # --- target ---
+  df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+  
+  # --- split ---
+  cut <- floor(prop * nrow(df_model))
+  
+  df_train <- df_model[1:cut, ]
+  
+  if (cut_corr==TRUE) {
+    # 1. Calcular a matriz de correlação (apenas para as colunas numéricas)
+    matriz_cor <- cor(df_train[, features], use = "complete.obs")
+    
+    # 2. Identificar variáveis com correlação > 0.8
+    # O argumento 'cutoff = 0.8' define o limite
+    # 'verbose = TRUE' ajuda a entender quais decisões o R está tomando
+    colunas_para_remover <- findCorrelation(matriz_cor, cutoff = 0.85, verbose = FALSE)
+    
+    # 3. Criar o novo vetor de features filtrado
+    features <- features[-colunas_para_remover]
+
+  }
+  df_test  <- df_model[(cut + 1):nrow(df_model), ]
+  
+  # =========================
+  # 📊 Seleção Stepwise
+  # =========================
+  
+  f_completa <- as.formula(paste("y ~", paste(features, collapse = " + ")))
+  
+  m_nulo <- glm(y ~ 1, data = df_train, family = binomial())
+  
+  # Dentro da função, antes do m_completo:
+  cor_matrix <- cor(df_train[, features])
+  highly_correlated <- caret::findCorrelation(cor_matrix, cutoff = 0.8)
+  features_filtradas <- features[-highly_correlated]
+  
+  m_completo <- glm(f_completa, data = df_train, family = binomial())
+  
+  # O Stepwise seleciona as melhores variáveis baseadas no AIC
+  model_step <- step(
+    m_nulo,
+    scope = list(lower = m_nulo, upper = m_completo),
+    direction = "both",
+    trace = FALSE 
+  )
+  
+  # --- Extração dos nomes das variáveis selecionadas ---
+  # labels(terms(...)) extrai os nomes dos preditores do modelo final
+  vars_selecionadas <- labels(terms(model_step))
+  
+  # Se o modelo final for apenas o intercepto (nenhuma variável útil)
+  if(length(vars_selecionadas) == 0) {
+    vars_string <- "Apenas Intercepto"
+  } else {
+    vars_string <- paste(vars_selecionadas, collapse = ", ")
+  }
+  
+  # =========================
+  # 🔍 Verificação de VIF
+  # =========================
+  vif_values <- NULL
+  if(length(vars_selecionadas) > 1) {
+    vif_values <- tryCatch({
+      car::vif(model_step)
+    }, error = function(e) return(NULL))
+  }
+  
+ 
+  return(
+    vars_selecionadas
+  )
+}
+```
+
+```{r}
+prop <- 0.7
+
+features <- c(
+      "temp_min_1","temp_min_2","temp_min_3",
+      "temp_max_1","temp_max_2","temp_max_3",
+      "umid_min_1","umid_min_2","umid_min_3",
+      "umid_max_1","umid_max_2","umid_max_3", 
+      "temp_amp_1", "umid_amp_1", 
+      "temp_amp_2", "umid_amp_2",
+      "temp_amp_3", "umid_amp_3","mean_temp_min",
+      "mean_temp_max",  "mean_temp_amp", "mean_umid_min",
+      "mean_umid_max", "mean_umid_amp","week"   
+    )
+
+vars_glm <- get_glm_vars(
+    df_dengue,
+    df_clima,
+    geocode,
+    features,
+    prop)
+
+vars_glm
+```
+
+```{r}
+vars_glm_cc <- get_glm_vars(
+    df_dengue,
+    df_clima,
+    geocode,
+    features,
+    prop, 
+    cut_corr = T)
+
+vars_glm_cc
+
+```
+
+```{r}
+
+run_glm_geocode <- function(
+    df_dengue,
+    df_clima,
+    g,
+    features,
+    prop
+){
+
+  # --- build dataset ---
+  df_model <- build_df_model_up(df_dengue, df_clima, g) %>%
+    dplyr::arrange(SE) %>%
+    tidyr::drop_na()
+
+  # evita casos pequenos
+  if (nrow(df_model) < 50) {
+    return(NULL)
+  }
+
+  # --- target ---
+  df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+
+  # --- split ---
+  cut <- floor(prop * nrow(df_model))
+
+  df_train <- df_model[1:cut, ]
+  df_test  <- df_model[(cut + 1):nrow(df_model), ]
+
+  # =========================
+  # 📊 GLM
+  # =========================
+  model_glm <- glm(
+    y ~ .,
+    data = df_train[, c("y", features)],
+    family = binomial()
+  )
+
+  prob_glm <- predict(
+    model_glm,
+    newdata = df_test,
+    type = "response"
+  )
+
+  pred_glm <- ifelse(prob_glm > 0.5, 1, 0)
+
+  # =========================
+  # Recall
+  # =========================
+  recall_fn <- function(y_true, y_pred) {
+
+    TP <- sum(y_true == 1 & y_pred == 1)
+    FN <- sum(y_true == 1 & y_pred == 0)
+
+    if ((TP + FN) == 0) {
+      return(NA)
+    }
+
+    TP / (TP + FN)
+  }
+
+  recall_glm <- recall_fn(df_test$y, pred_glm)
+
+  # =========================
+  #  retorno
+  # =========================
+  return(
+    data.frame(
+      geocode = g,
+      recall_glm = recall_glm
+    )
+  )
+}
+
+```
+
+```{r}
+run_glm_geocode(
+    df_dengue,
+    df_clima,
+    geocode,
+    features,
+    prop
+)
+```
+
+```{r}
+run_glm_geocode(
+    df_dengue,
+    df_clima,
+    geocode,
+    vars_glm,
+    prop
+)
+
+
+```
+
+```{r}
+run_glm_geocode(
+    df_dengue,
+    df_clima,
+    geocode,
+    vars_glm_cc,
+    prop
+)
+
+```
+
+```{r}
+library(corrplot)
+
+
+# --- build dataset ---
+df_model <- build_df_model_up(df_dengue, df_clima, geocode) %>%
+    dplyr::arrange(SE) %>%
+    tidyr::drop_na()
+
+  # evita casos pequenos
+if (nrow(df_model) < 50) {
+  return(NULL)
+  }
+
+  # --- target ---
+df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+
+# --- split ---
+cut <- floor(prop * nrow(df_model))
+
+df_train <- df_model[1:cut, ]
+
+# Seleciona apenas as colunas numéricas (features)
+M <- cor(df_train[, features], use = "complete.obs")
+
+# Plota a matriz
+corrplot(M, method = "color", type = "upper", 
+         addCoef.col = "black", number.cex = 0.7,
+         tl.col = "black", tl.srt = 45)
+
+```
+
+```{r}
+
+# 1. Calcular a matriz de correlação (apenas para as colunas numéricas)
+matriz_cor <- cor(df_train[, features], use = "complete.obs")
+
+# 2. Identificar variáveis com correlação > 0.8
+# O argumento 'cutoff = 0.8' define o limite
+# 'verbose = TRUE' ajuda a entender quais decisões o R está tomando
+colunas_para_remover <- findCorrelation(matriz_cor, cutoff = 0.85, verbose = FALSE)
+
+# 3. Criar o novo vetor de features filtrado
+features_filtradas <- features[-colunas_para_remover]
+
+features_filtradas
+
+```

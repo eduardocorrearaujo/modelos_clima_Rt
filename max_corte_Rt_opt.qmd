@@ -1,0 +1,636 @@
+---
+title: "max_corte_Rt_opt"
+format: html
+editor: visual
+---
+
+## 
+
+## Alterando o corte do Rt, a partir da probabilidade de ser maior do que 1.
+
+```{r}
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(caret)
+library(mlr3measures)
+library(lubridate)
+library(purrr)
+
+
+source("parameters/ctree_aux_fun.R")
+source("clima_model_func.R")
+```
+
+Função para preparar os dados
+
+```{r}
+
+build_df_model_corte <- function(df_dengue, df_clima, df_c_ref, geocode, corte = 0.5) {
+  
+  # ---------------- dengue ----------------
+  df_d_f <- df_dengue %>%
+    dplyr::filter(municipio_geocodigo == geocode) %>%
+    dplyr::select(data_iniSE, SE, p_rt1, Rt, p_inc100k) %>%
+    dplyr::mutate(
+      Rt1 = factor(p_rt1 > corte, labels = c("Rt<=1", "Rt>1"))
+    )
+  
+  # ---------------- clima ----------------
+  vars_mean <- c(
+    "temp_max", "umid_max",
+    "temp_med", "umid_med",
+    "temp_min", "umid_min"
+  )
+  
+  df_c_f <- df_clima %>%
+    dplyr::filter(geocode == !!geocode) %>%
+    dplyr::group_by(epiweek) %>%
+    dplyr::summarise(
+      
+      # contagem de dias acima do limiar (dados diários)
+      thr_umid_min = sum(.data$umid_min > limiar_umid, na.rm = TRUE),
+      thr_temp_min = sum(.data$temp_min > limiar_temp, na.rm = TRUE),
+      
+      # médias semanais
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ mean(.x, na.rm = TRUE)
+      ),
+      
+      precip_tot = sum(precip_tot, na.rm = TRUE),
+      
+      .groups = "drop"
+    ) %>%
+    dplyr::rename(SE = epiweek) %>%
+    dplyr::mutate(
+      temp_amp = temp_max - temp_min,
+      umid_amp = umid_max - umid_min
+    )
+  
+  # -------------- clima ref -------------
+  
+  df_c_ref <- df_c_ref %>% filter(geocode == !!geocode)
+  
+  
+  df_c_ref <- df_c_ref %>%
+    dplyr::mutate(
+      epiweek = as.integer(
+        paste0(year, sprintf("%02d", SE))
+      )
+    ) 
+  
+  df_c_ref <- df_c_ref %>% 
+    select(epiweek, temp_min_median, umid_min_median)
+  
+  df_c_ref <- df_c_ref %>% 
+    dplyr::rename(
+      SE = epiweek,
+      temp_min_ref = temp_min_median,
+      umid_min_ref = umid_min_median, 
+    )
+  
+  
+  df_c_f <- dplyr::left_join(df_c_f, df_c_ref, by = "SE") %>%
+    tidyr::drop_na()
+  
+  
+  df_c_f <- df_c_f %>%
+    mutate(diff_temp_min = temp_min - temp_min_ref,
+           diff_umid_min = umid_min - umid_min_ref)
+  
+  # ---------------- merge ----------------
+  df_model <- dplyr::left_join(df_d_f, df_c_f, by = "SE") %>%
+    dplyr::arrange(SE)
+  
+  # ---------------- arredondamento ----------------
+  vars_round <- c(
+    "p_inc100k", "p_rt1", "Rt", "temp_min", "temp_med", "temp_max", "temp_amp",
+    "umid_min", "umid_med", "umid_max", "umid_amp", "thr_umid_min", "thr_temp_min",
+    "diff_temp_min", "diff_umid_min"
+  )
+  
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_round),
+        ~ round(.x, 2)
+      )
+    )
+  
+  # ---------------- lags ----------------
+  
+  for (v in vars_round) {
+    for (k in 1:4) {
+      df_model[[paste0(v, "_", k)]] <-
+        dplyr::lag(df_model[[v]], k)
+    }
+  }
+  
+  # ---------------- médias móveis ----------------
+  vars_mean <- c(
+    "temp_min",
+    "temp_max",
+    "temp_amp",
+    "umid_min",
+    "umid_max",
+    "umid_amp"
+  )
+  
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ rowMeans(
+          dplyr::pick(
+            dplyr::starts_with(paste0(dplyr::cur_column(), "_"))
+          ),
+          na.rm = TRUE
+        ),
+        .names = "mean_{.col}"
+      )
+    ) %>%
+    tidyr::drop_na()
+  
+  
+  df_model <- df_model %>% 
+    mutate(
+      thr_temp = thr_temp_min_1 + thr_temp_min_2 + thr_temp_min_3,
+      thr_umid = thr_umid_min_1 + thr_umid_min_2 + thr_umid_min_3 
+    )
+  
+  df_model$week <- as.numeric(substr(df_model$SE, 5, 6))
+  
+  
+  return(df_model)
+} 
+
+
+prepare_data <- function(
+    df_dengue,
+    df_clima,
+    df_clima_ref,
+    geocode,
+    corte,
+    features,
+    prop = 0.7,
+    cut_corr = TRUE,
+    corr_cutoff = 0.85
+) {
+  
+  # ======================
+  # monta dataset
+  # ======================
+  
+  df_model <- build_df_model_corte(
+    df_dengue,
+    df_clima,
+    df_clima_ref,
+    geocode,
+    corte = corte
+  ) %>%
+    arrange(SE) %>%
+    tidyr::drop_na()
+  
+  # target
+  df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+  
+  # split
+  cut <- floor(prop * nrow(df_model))
+  
+  df_train <- df_model[1:cut, ]
+  df_test  <- df_model[(cut + 1):nrow(df_model), ]
+  
+  # ======================
+  # filtra features
+  # ======================
+  
+  sds <- sapply(df_train[, features], sd, na.rm = TRUE)
+  
+  filt_feat <- names(sds[!is.na(sds) & sds > 0])
+  
+  # apenas numéricas
+  filt_feat <- filt_feat[
+    sapply(df_train[, filt_feat], is.numeric)
+  ]
+  
+  # remove correlação
+  if (cut_corr && length(filt_feat) > 1) {
+    
+    matriz_cor <- cor(
+      df_train[, filt_feat],
+      use = "complete.obs"
+    )
+    
+    cols_remove <- findCorrelation(
+      matriz_cor,
+      cutoff = corr_cutoff
+    )
+    
+    if (length(cols_remove) > 0) {
+      filt_feat <- filt_feat[-cols_remove]
+    }
+  }
+  
+  return(list(
+    df_model = df_model,
+    df_train = df_train,
+    df_test = df_test,
+    features = filt_feat
+  ))
+}
+
+```
+
+Função para treinar e avaliar o modelo:
+
+```{r}
+run_tree_model <- function(df_train, df_test, features) {
+  
+  if (length(features) == 0) {
+    return(NULL)
+  }
+  
+  # fórmula
+  formula_tree <- as.formula(
+    paste("y ~", paste(features, collapse = " + "))
+  )
+  
+  # treino
+  df_train_tree <- df_train
+  df_train_tree$y <- factor(df_train_tree$y)
+  
+  tree.c <- ctree(
+    formula_tree,
+    control = ctree_control(maxdepth = 3),
+    data = df_train_tree
+  )
+  
+  
+  # predição
+  pred_train <- predict(tree.c, newdata = df_train)
+  pred_test  <- predict(tree.c, newdata = df_test)
+  
+  pred_train <- as.numeric(as.character(pred_train))
+  pred_test  <- as.numeric(as.character(pred_test))
+  
+  
+  week_test <- as.integer(substr(as.character(df_test$SE),
+                                   nchar(as.character(df_test$SE)) - 1,
+                                   nchar(as.character(df_test$SE))))
+    
+  epidemic_idx <- week_test >= 41 | week_test <= 20
+    
+  # evita erro caso não haja semanas epidêmicas no teste
+  if (sum(epidemic_idx) == 0) next
+    
+  recall_base <- eval_model(
+      df_test$y[epidemic_idx],
+      pred_test[epidemic_idx]
+    )
+  
+  # métricas
+  metrics_train <- eval_model(df_train$y, pred_train)
+  metrics_test  <- recall_base
+  
+  return(list(
+    model = tree.c,
+    train = metrics_train,
+    test = metrics_test
+  ))
+}
+```
+
+Definição de variáveis para rodar o modelo :\
+
+```{r}
+
+features <- c("temp_min_1", "temp_min_2", "temp_min_3", "temp_min_4", 
+                      "temp_med_1", "temp_med_2", "temp_med_3", "temp_med_4", "temp_max_1","temp_max_2","temp_max_3", "temp_max_4", "temp_amp_1", "temp_amp_2", "temp_amp_3",
+                      "temp_amp_4", "umid_min_1", "umid_min_2","umid_min_3","umid_min_4", "umid_med_1","umid_med_2","umid_med_3", "umid_med_4","umid_max_1","umid_max_2", "umid_max_3",  "umid_max_4", "umid_amp_1","umid_amp_2", "umid_amp_3", "umid_amp_4", "diff_temp_min_1", "diff_temp_min_2", "diff_temp_min_3", "diff_temp_min_4", "diff_umid_min_1", "diff_umid_min_2", "diff_umid_min_3", "diff_umid_min_4", "mean_temp_min",   "mean_temp_max", "mean_temp_amp",  "mean_umid_min","mean_umid_max","mean_umid_amp","thr_temp", "thr_umid",  "p_inc100k_1", "p_rt1_1", "Rt_1","p_inc100k_2", "p_rt1_2", "Rt_2", "p_inc100k_3", "p_rt1_3", "Rt_3")
+
+prop = 0.7 
+cut_corr = T 
+uf = 'MG'
+geocode = 3106200
+
+```
+
+Carregar os dados:\
+
+```{r}
+
+dados <- load_data_uf(uf)
+  
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+df_clima_ref <- dados$clima_ref
+
+corte = 0.5 
+
+prep <- prepare_data(
+  df_dengue,
+  df_clima,
+  df_clima_ref,
+  geocode,
+  corte,
+  features,
+  prop = prop,
+  cut_corr = cut_corr
+)
+
+res_model <- run_tree_model(
+  prep$df_train,
+  prep$df_test,
+  prep$features
+)
+
+print(res_model$train["recall"])
+print(res_model$test["recall"])
+print(res_model$train["mcc"])
+print(res_model$test["mcc"])
+```
+
+Otimização dos cortes usando o MCC:
+
+```{r}
+
+cortes <- seq(0.5, 0.9, by = 0.05)
+
+resultados <- purrr::map_dfr(cortes, function(corte) {
+  
+  prep <- prepare_data(
+    df_dengue,
+    df_clima,
+    df_clima_ref,
+    geocode,
+    corte,
+    features,
+    prop = prop,
+    cut_corr = cut_corr
+  )
+  nrows = nrow(prep$df_train)
+  
+  cut <- floor(prop * nrows)
+  
+  df_train <- prep$df_train[1:cut, ]
+  df_test  <- prep$df_train[(cut + 1):nrows, ]
+  
+  
+  
+  res_model <- run_tree_model(
+    df_train,
+    df_test,
+    prep$features
+  )
+  
+  if (is.null(res_model)) {
+    return(NULL)
+  }
+  
+  data.frame(
+    corte = corte,
+    recall_train = res_model$train["recall"],
+    recall_test = res_model$test["recall"],
+    mcc_train = res_model$train["mcc"],
+    mcc_test = res_model$test["mcc"]
+  )
+})
+
+best_row <- resultados %>%
+  arrange(desc(mcc_test)) %>%
+  slice(1)
+
+print(best_row)
+```
+
+```{r}
+plot(
+  resultados$corte,
+  resultados$mcc_train,
+  type = "b",
+  xlab = "Corte",
+  ylab = "MCC treino"
+)
+
+```
+
+```{r}
+best_row$corte
+```
+
+Aplicando o corte selecionado para verificar a mudança:
+
+```{r}
+
+corte = best_row$corte
+
+prep <- prepare_data(
+  df_dengue,
+  df_clima,
+  df_clima_ref,
+  geocode,
+  corte,
+  features,
+  prop = prop,
+  cut_corr = cut_corr
+)
+
+res_model <- run_tree_model(
+  prep$df_train,
+  prep$df_test,
+  prep$features
+)
+
+print(res_model$train["recall"])
+print(res_model$test["recall"])
+print(res_model$train["mcc"])
+print(res_model$test["mcc"])
+
+```
+
+Aplicando para múltiplos geocodes:
+
+```{r}
+df_capitais <- data.frame(
+  uf = c(
+    "AC","AL","AP","AM","BA","CE","DF","ES","GO","MA",
+    "MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN",
+    "RS","RO","RR","SC","SP","SE","TO"
+  ),
+  geocode = c(
+    1200401, # Rio Branco
+    2704302, # Maceió
+    1600303, # Macapá
+    1302603, # Manaus
+    2927408, # Salvador
+    2304400, # Fortaleza
+    5300108, # Brasília
+    3205309, # Vitória
+    5208707, # Goiânia
+    2111300, # São Luís
+    5103403, # Cuiabá
+    5002704, # Campo Grande
+    3106200, # Belo Horizonte
+    1501402, # Belém
+    2507507, # João Pessoa
+    4106902, # Curitiba
+    2611606, # Recife
+    2211001, # Teresina
+    3304557, # Rio de Janeiro
+    2408102, # Natal
+    4314902, # Porto Alegre
+    1100205, # Porto Velho
+    1400100, # Boa Vista
+    4205407, # Florianópolis
+    3550308, # São Paulo
+    2800308, # Aracaju
+    1721000  # Palmas
+)
+) 
+
+df_capitais
+
+```
+
+Gerando o worflow acima para todas as capitais:
+
+```{r}
+run_capital <- function(uf, geocode,
+                        features,
+                        prop = 0.7,
+                        cut_corr = TRUE,
+                        cortes = seq(0.5, 0.9, by = 0.05)){
+  
+  
+  dados <- load_data_uf(uf)
+  
+  df_dengue <- dados$dengue
+  df_clima  <- dados$clima
+  df_clima_ref <- dados$clima_ref
+  
+  
+  cortes <- seq(0.5, 0.9, by = 0.05)
+
+  resultados <- purrr::map_dfr(cortes, function(corte) {
+    
+    prep <- prepare_data(
+      df_dengue,
+      df_clima,
+      df_clima_ref,
+      geocode,
+      corte,
+      features,
+      prop = prop,
+      cut_corr = cut_corr
+    )
+    nrows = nrow(prep$df_train)
+    
+    cut <- floor(prop * nrows)
+    
+    df_train <- prep$df_train[1:cut, ]
+    df_test  <- prep$df_train[(cut + 1):nrows, ]
+    
+    
+    
+    res_model <- run_tree_model(
+      df_train,
+      df_test,
+      prep$features
+    )
+    
+    if (is.null(res_model)) {
+      return(NULL)
+    }
+    
+    data.frame(
+      corte = corte,
+      recall_train = res_model$train["recall"],
+      recall_test = res_model$test["recall"],
+      mcc_train = res_model$train["mcc"],
+      mcc_test = res_model$test["mcc"]
+    )
+    })
+    
+    best_row <- resultados %>%
+      arrange(desc(recall_test)) %>%
+      slice(1)
+    
+    
+    corte = best_row$corte
+
+    prep <- prepare_data(
+      df_dengue,
+      df_clima,
+      df_clima_ref,
+      geocode,
+      corte,
+      features,
+      prop = prop,
+      cut_corr = cut_corr
+    )
+    
+    res_model <- run_tree_model(
+      prep$df_train,
+      prep$df_test,
+      prep$features
+    )
+    
+    #print(corte)
+    #print(res_model)
+    
+    
+  return(data.frame(
+    corte        = corte,
+    recall_train = res_model$train[["recall"]],
+    recall_test  = res_model$test[["recall"]],
+    mcc_train    = res_model$train[["mcc"]],
+    mcc_test     = res_model$test[["mcc"]]
+  ))
+    
+}
+
+```
+
+```         
+```
+
+```{r}
+df<- run_capital(uf, geocode,
+                        features,
+                        prop = 0.7,
+                        cut_corr = TRUE,
+                        cortes = seq(0.5, 0.9, by = 0.05))
+
+print(df)
+```
+
+```{r}
+
+# 2. Aplica a função para todas as linhas
+df_resultados <- pmap_dfr(df_capitais, function(uf, geocode) {
+  
+  # Executa a função para a capital atual
+  res <- run_capital(uf = uf, geocode = geocode, features = features,
+                     prop = 0.7,
+                        cut_corr = TRUE,
+                        cortes = seq(0.5, 0.9, by = 0.05))
+  
+  # Garante que o resultado guarde a UF e o Geocode correspondente
+  if (!is.null(res)) {
+    data.frame(uf = uf, geocode = geocode, res)
+  } else {
+    NULL
+  }
+})
+
+# Visualiza o resultado final concatenado
+print(df_resultados)
+```
+
+```{r}
+
+write.csv(df_resultados, "results/results_up_opt.csv", row.names = FALSE)
+```

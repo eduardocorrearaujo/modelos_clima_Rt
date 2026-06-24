@@ -1,0 +1,521 @@
+---
+title: "max_corte_Rt"
+format: html
+editor: visual
+---
+
+## Alterando o corte do Rt, a partir da probabilidade de ser maior do que 1.
+
+```{r}
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(caret)
+library(mlr3measures)
+
+source("parameters/ctree_aux_fun.R")
+source("clima_model_func.R")
+```
+
+```{r}
+build_df_model_corte <- function(df_dengue, df_clima, df_c_ref, geocode, corte = 0.5) {
+  
+  # ---------------- dengue ----------------
+  df_d_f <- df_dengue %>%
+    dplyr::filter(municipio_geocodigo == geocode) %>%
+    dplyr::select(data_iniSE, SE, p_rt1, Rt, p_inc100k) %>%
+    dplyr::mutate(
+      Rt1 = factor(p_rt1 > corte, labels = c("Rt<=1", "Rt>1"))
+    )
+  
+  # ---------------- clima ----------------
+  vars_mean <- c(
+    "temp_max", "umid_max",
+    "temp_med", "umid_med",
+    "temp_min", "umid_min"
+  )
+  
+  
+  
+  df_c_f <- df_clima %>%
+    dplyr::filter(geocode == !!geocode) %>%
+    dplyr::group_by(epiweek) %>%
+    dplyr::summarise(
+      
+      # contagem de dias acima do limiar (dados diários)
+      thr_umid_min = sum(.data$umid_min > limiar_umid, na.rm = TRUE),
+      thr_temp_min = sum(.data$temp_min > limiar_temp, na.rm = TRUE),
+      
+      # médias semanais
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ mean(.x, na.rm = TRUE)
+      ),
+      
+      precip_tot = sum(precip_tot, na.rm = TRUE),
+      
+      .groups = "drop"
+    ) %>%
+    dplyr::rename(SE = epiweek) %>%
+    dplyr::mutate(
+      temp_amp = temp_max - temp_min,
+      umid_amp = umid_max - umid_min
+    )
+  
+  # -------------- clima ref -------------
+  
+  df_c_ref <- df_c_ref %>% filter(geocode == !!geocode)
+  
+  
+  df_c_ref <- df_c_ref %>%
+    dplyr::mutate(
+      epiweek = as.integer(
+        paste0(year, sprintf("%02d", SE))
+      )
+    ) 
+  
+  df_c_ref <- df_c_ref %>% 
+    select(epiweek, temp_min_median, umid_min_median)
+  
+  df_c_ref <- df_c_ref %>% 
+    dplyr::rename(
+      SE = epiweek,
+      temp_min_ref = temp_min_median,
+      umid_min_ref = umid_min_median, 
+    )
+  
+  
+  df_c_f <- dplyr::left_join(df_c_f, df_c_ref, by = "SE") %>%
+    tidyr::drop_na()
+  
+  
+  df_c_f <- df_c_f %>%
+    mutate(diff_temp_min = temp_min - temp_min_ref,
+           diff_umid_min = umid_min - umid_min_ref)
+  
+  # ---------------- merge ----------------
+  df_model <- dplyr::left_join(df_d_f, df_c_f, by = "SE") %>%
+    dplyr::arrange(SE)
+  
+  # ---------------- arredondamento ----------------
+  vars_round <- c(
+    "p_inc100k", "p_rt1", "Rt", "temp_min", "temp_med", "temp_max", "temp_amp",
+    "umid_min", "umid_med", "umid_max", "umid_amp", "thr_umid_min", "thr_temp_min",
+    "diff_temp_min", "diff_umid_min"
+  )
+  
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_round),
+        ~ round(.x, 2)
+      )
+    )
+  
+  # ---------------- lags ----------------
+  
+  for (v in vars_round) {
+    for (k in 1:4) {
+      df_model[[paste0(v, "_", k)]] <-
+        dplyr::lag(df_model[[v]], k)
+    }
+  }
+  
+  # ---------------- médias móveis ----------------
+  vars_mean <- c(
+    "temp_min",
+    "temp_max",
+    "temp_amp",
+    "umid_min",
+    "umid_max",
+    "umid_amp"
+  )
+  
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ rowMeans(
+          dplyr::pick(
+            dplyr::starts_with(paste0(dplyr::cur_column(), "_"))
+          ),
+          na.rm = TRUE
+        ),
+        .names = "mean_{.col}"
+      )
+    ) %>%
+    tidyr::drop_na()
+  
+  
+  df_model <- df_model %>% 
+    mutate(
+      thr_temp = thr_temp_min_1 + thr_temp_min_2 + thr_temp_min_3,
+      thr_umid = thr_umid_min_1 + thr_umid_min_2 + thr_umid_min_3 
+    )
+  
+  df_model$week <- as.numeric(substr(df_model$SE, 5, 6))
+  
+  
+  return(df_model)
+} 
+
+```
+
+```{r}
+
+uf = 'MG'
+geocode = 3106200
+
+```
+
+```{r}
+
+features <- c("temp_min_1", "temp_min_2", "temp_min_3", "temp_min_4", 
+                      "temp_med_1", "temp_med_2", "temp_med_3", "temp_med_4", "temp_max_1","temp_max_2","temp_max_3", "temp_max_4", "temp_amp_1", "temp_amp_2", "temp_amp_3",
+                      "temp_amp_4", "umid_min_1", "umid_min_2","umid_min_3","umid_min_4", "umid_med_1","umid_med_2","umid_med_3", "umid_med_4","umid_max_1","umid_max_2", "umid_max_3",  "umid_max_4", "umid_amp_1","umid_amp_2", "umid_amp_3", "umid_amp_4", "diff_temp_min_1", "diff_temp_min_2", "diff_temp_min_3", "diff_temp_min_4", "diff_umid_min_1", "diff_umid_min_2", "diff_umid_min_3", "diff_umid_min_4", "mean_temp_min",   "mean_temp_max", "mean_temp_amp",  "mean_umid_min","mean_umid_max","mean_umid_amp","thr_temp", "thr_umid",  "p_inc100k_1", "p_rt1_1", "Rt_1","p_inc100k_2", "p_rt1_2", "Rt_2", "p_inc100k_3", "p_rt1_3", "Rt_3")
+
+prop = 0.7 
+cut_corr = T 
+
+dados <- load_data_uf(uf)
+  
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+df_clima_ref <- dados$clima_ref
+
+```
+
+```{r}
+
+corte = 0.5
+
+df_model <- build_df_model_corte(df_dengue, df_clima, df_clima_ref,  geocode, corte =corte) %>%
+      arrange(SE) %>%
+      tidyr::drop_na()
+    
+
+# --- target ---
+df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+  
+# --- desbalanceamento ---
+prop_total <- mean(df_model$y)
+    
+# --- split ---
+cut <- floor(prop * nrow(df_model))
+    
+df_train <- df_model[1:cut, ]
+df_test  <- df_model[(cut + 1):nrow(df_model), ]
+    
+   
+sds <- sapply(df_train[, features], sd, na.rm = TRUE)
+    # remover sd zero ou NA
+features <- names(sds[!is.na(sds) & sds > 0])
+    
+# --- features ---
+    
+if (cut_corr==TRUE) {
+    # 1. Calcular a matriz de correlação (apenas para as colunas numéricas)
+    matriz_cor <- cor(df_train[, features], use = "complete.obs")
+      
+    # 2. Identificar variáveis com correlação > 0.8
+    # O argumento 'cutoff = 0.8' define o limite
+    # 'verbose = TRUE' ajuda a entender quais decisões o R está tomando
+    colunas_para_remover <- findCorrelation(matriz_cor, cutoff = 0.85, verbose = FALSE)
+      
+      # 3. Criar o novo vetor de features filtrado
+      filt_feat <- features[-colunas_para_remover]
+      
+    }
+    
+    
+# ===========================
+# Baseline. modelo de árvore 
+# ===========================
+    
+formula_tree <- as.formula(
+      paste("y ~", paste(filt_feat, collapse = " + "))
+    )
+    
+df_train_tree <- df_train
+df_train_tree$y <- factor(df_train_tree$y)
+    
+tree.c <- ctree(
+      formula_tree, 
+      control = ctree_control(maxdepth = 3),
+      data = df_train_tree)
+
+pred_train <- predict(tree.c, newdata = df_train)
+
+pred_test <-predict(tree.c, newdata = df_test)
+
+
+recall_train <- eval_model(df_train$y, pred_train)
+
+recall_test <- eval_model(df_test$y, pred_test)
+
+
+print(recall_train['recall'])
+print(recall_test['recall'])
+
+
+print(recall_train['mcc'])
+print(recall_test['mcc'])
+
+
+```
+
+## Otimizando o valor do MCC grid search:
+
+```{r}
+
+cortes <- seq(0.5, 0.9, by = 0.05)
+
+resultados <- data.frame()
+
+for (corte in cortes) {
+  
+  # ======================
+  # monta dataset
+  # ======================
+  
+  df_model <- build_df_model_corte(
+    df_dengue,
+    df_clima,
+    df_clima_ref,
+    geocode,
+    corte = corte
+  ) %>%
+    arrange(SE) %>%
+    tidyr::drop_na()
+  
+  # target
+  df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+  
+  # split
+  cut <- floor(prop * nrow(df_model))
+  
+  df_train <- df_model[1:cut, ]
+  df_test  <- df_model[(cut + 1):nrow(df_model), ]
+  
+  # ======================
+  # filtra features
+  # ======================
+  
+  sds <- sapply(df_train[, features], sd, na.rm = TRUE)
+  
+  filt_feat <- names(sds[!is.na(sds) & sds > 0])
+  
+  # apenas numéricas
+  filt_feat <- filt_feat[
+    sapply(df_train[, filt_feat], is.numeric)
+  ]
+  
+  # remove correlação
+  if (cut_corr == TRUE) {
+    
+    matriz_cor <- cor(
+      df_train[, filt_feat],
+      use = "complete.obs"
+    )
+    
+    cols_remove <- findCorrelation(
+      matriz_cor,
+      cutoff = 0.85
+    )
+    
+    if (length(cols_remove) > 0) {
+      filt_feat <- filt_feat[-cols_remove]
+    }
+  }
+  
+  # evita erro
+  if (length(filt_feat) == 0) next
+  
+  # ======================
+  # modelo
+  # ======================
+  
+  formula_tree <- as.formula(
+    paste("y ~", paste(filt_feat, collapse = " + "))
+  )
+  
+  df_train_tree <- df_train
+  df_train_tree$y <- factor(df_train_tree$y)
+  
+  tree.c <- ctree(
+    formula_tree,
+    control = ctree_control(maxdepth = 3),
+    data = df_train_tree
+  )
+  
+  # predição
+  pred_train <- predict(tree.c, newdata = df_train)
+  
+  pred_train <- as.numeric(as.character(pred_train))
+  
+  # MCC
+  recall_train <- eval_model(df_train$y, pred_train)
+  
+  mcc_train <- recall_train["mcc"]
+  
+  # salva resultado
+  resultados <- rbind(
+    resultados,
+    data.frame(
+      corte = corte,
+      mcc_train = mcc_train
+    )
+  )
+}
+
+# ======================
+# melhor corte
+# ======================
+
+best_row <- resultados[which.max(resultados$mcc_train), ]
+
+print(best_row)
+
+```
+
+```{r}
+plot(
+  resultados$corte,
+  resultados$mcc_train,
+  type = "b"
+)
+```
+
+```{r}
+corte = 0.8
+
+df_model <- build_df_model_corte(df_dengue, df_clima, df_clima_ref,  geocode, corte =corte) %>%
+      arrange(SE) %>%
+      tidyr::drop_na()
+    
+
+# --- target ---
+df_model$y <- ifelse(df_model$Rt1 == "Rt>1", 1, 0)
+  
+# --- desbalanceamento ---
+prop_total <- mean(df_model$y)
+    
+# --- split ---
+cut <- floor(prop * nrow(df_model))
+    
+df_train <- df_model[1:cut, ]
+df_test  <- df_model[(cut + 1):nrow(df_model), ]
+    
+   
+sds <- sapply(df_train[, features], sd, na.rm = TRUE)
+    # remover sd zero ou NA
+features <- names(sds[!is.na(sds) & sds > 0])
+    
+# --- features ---
+    
+if (cut_corr==TRUE) {
+    # 1. Calcular a matriz de correlação (apenas para as colunas numéricas)
+    matriz_cor <- cor(df_train[, features], use = "complete.obs")
+      
+    # 2. Identificar variáveis com correlação > 0.8
+    # O argumento 'cutoff = 0.8' define o limite
+    # 'verbose = TRUE' ajuda a entender quais decisões o R está tomando
+    colunas_para_remover <- findCorrelation(matriz_cor, cutoff = 0.85, verbose = FALSE)
+      
+      # 3. Criar o novo vetor de features filtrado
+      filt_feat <- features[-colunas_para_remover]
+      
+    }
+    
+    
+# ===========================
+# Baseline. modelo de árvore 
+# ===========================
+    
+formula_tree <- as.formula(
+      paste("y ~", paste(filt_feat, collapse = " + "))
+    )
+    
+df_train_tree <- df_train
+df_train_tree$y <- factor(df_train_tree$y)
+    
+tree.c <- ctree(
+      formula_tree, 
+      control = ctree_control(maxdepth = 3),
+      data = df_train_tree)
+
+pred_train <- predict(tree.c, newdata = df_train)
+
+pred_test <-predict(tree.c, newdata = df_test)
+
+
+recall_train <- eval_model(df_train$y, pred_train)
+
+recall_test <- eval_model(df_test$y, pred_test)
+
+
+print(recall_train['recall'])
+print(recall_test['recall'])
+
+print(recall_train['mcc'])
+print(recall_test['mcc'])
+
+```
+
+Em quantas semanas isso muda? Em quais meses?
+
+```{r}
+
+df_d_f <- df_dengue %>%
+    dplyr::filter(municipio_geocodigo == geocode) %>%
+    dplyr::select(data_iniSE, SE, p_rt1, Rt, p_inc100k) %>%
+    dplyr::mutate(
+      Rt1_t = factor(Rt > 1, labels = c("Rt<=1", "Rt>1")),
+      Rt_v1 = factor(p_rt1 > 0.5, labels = c("Rt<=1", "Rt>1")),
+      Rt_v2 = factor(p_rt1 > 0.8, labels = c("Rt<=1", "Rt>1"))
+
+    )
+
+head(df_d_f)
+  
+```
+
+```{r}
+
+df_d_f %>% filter(Rt1_t != Rt_v1)
+```
+
+```{r}
+library(lubridate)
+
+df_diff <- df_d_f %>% filter(Rt1_t != Rt_v2)
+
+df_diff$mes <- month(df_diff$data_iniSE) 
+
+print(count(df_diff)/count(df_d_f))
+
+```
+
+```{r}
+df_diff %>%
+  count(mes)
+```
+
+Otimizando para todas as capitais e salvando:
+
+Recall antes no treino e teste
+
+MCC antes no treino e teste
+
+Valor de corte
+
+Recall depois no treino e teste
+
+MCC depois no treino e teste
+
+```{r}
+
+
+```

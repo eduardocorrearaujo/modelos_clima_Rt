@@ -1,0 +1,338 @@
+---
+title: "modelo_clima_analises"
+format: html
+editor: visual
+---
+
+## Import packages
+
+```{r}
+
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(Hmisc)
+library(xgboost)
+library(lightgbm)
+
+
+source("parameters/ctree_aux_fun.R")
+source("clima_model_func.R")
+
+
+```
+
+Load data:
+
+```{r}
+uf <- "PR"
+geocode <- 4108304 
+
+dados <- load_data_uf(uf)
+
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+
+df_model <- build_df_model(df_dengue, df_clima, geocode)
+
+head(df_model)
+```
+
+```{r}
+df_rt_l1 = df_dengue %>% filter(Rt>=1) 
+
+ggplot(df_rt_l1, aes(x = p_rt1)) +
+  geom_histogram(na.rm = TRUE)
+```
+
+```{r}
+splits <- split_df_time(df_model, prop = 0.7)
+
+df_train <- splits$train
+df_test  <- splits$test
+
+```
+
+```{r}
+
+head(df_test)
+```
+
+```{r}
+
+print('Todo o dataframe:')
+df_model %>%
+  dplyr::count(Rt1) %>%
+  dplyr::mutate(prop = n / sum(n)) %>%
+  print()
+
+print('DataFrame de treino:')
+df_train %>%
+  dplyr::count(Rt1) %>%
+  dplyr::mutate(prop = n / sum(n)) %>%
+  print()
+
+print('DataFrame de test:')
+df_test %>%
+  dplyr::count(Rt1) %>%
+  dplyr::mutate(prop = n / sum(n)) %>%
+  print()
+
+```
+
+Os datasets de treino e teste estão bem equilibrados.
+
+```{r}
+tree.c <- ctree(
+        Rt1 ~ temp_min_1 + temp_min_2 + temp_min_3 + 
+          temp_max_1 + temp_max_2 + temp_max_3 +
+          umid_min_1 + umid_min_2 + umid_min_3 +
+          umid_max_1 + umid_max_2 + umid_max_3, 
+        control = ctree_control(maxdepth = 3),
+        data = df_train)
+
+tree.c
+```
+
+```{r}
+plot(tree.c)
+```
+
+Matriz de confusão
+
+```{r}
+pred_class <- predict(tree.c, newdata = df_test)
+
+df_test <- df_test %>%
+  dplyr::mutate(
+    pred_class = pred_class,
+  )
+
+conf_mat <- table(
+  Real = df_test$Rt1,
+  Pred = df_test$pred_class
+)
+
+print(conf_mat)
+```
+
+Recall
+
+```{r}
+TP <- conf_mat["Rt>1", "Rt>1"]
+FN <- conf_mat["Rt>1", "Rt<=1"]
+
+recall <- TP / (TP + FN)
+
+recall
+```
+
+```{r}
+92/(92+38)
+```
+
+```{r}
+df_train$y <- ifelse(df_train$Rt1 == "Rt>1", 1, 0)
+df_test$y  <- ifelse(df_test$Rt1 == "Rt>1", 1, 0)
+
+# features
+features <- c(
+  "temp_min_1","temp_min_2","temp_min_3",
+  "temp_max_1","temp_max_2","temp_max_3",
+  "umid_min_1","umid_min_2","umid_min_3",
+  "umid_max_1","umid_max_2","umid_max_3"
+)
+```
+
+Modelo logístico
+
+```{r}
+model_glm <- glm(
+  y ~ .,
+  data = df_train[, c("y", features)],
+  family = binomial()
+)
+
+prob_glm <- predict(model_glm, df_test, type = "response")
+pred_glm <- ifelse(prob_glm > 0.5, 1, 0)
+```
+
+Modelo xgboost:\
+
+```{r}
+
+dtrain <- xgb.DMatrix(
+  data = as.matrix(df_train[, features]),
+  label = df_train$y
+)
+
+dtest <- xgb.DMatrix(
+  data = as.matrix(df_test[, features]),
+  label = df_test$y
+)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "logloss",
+  max_depth = 3,
+  eta = 0.1
+)
+
+model_xgb <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 100,
+  verbose = 0
+)
+
+prob_xgb <- predict(model_xgb, dtest)
+pred_xgb <- ifelse(prob_xgb > 0.5, 1, 0)
+
+```
+
+```{r}
+
+dtrain_lgb <- lgb.Dataset(
+  data = as.matrix(df_train[, features]),
+  label = df_train$y
+)
+
+params_lgb <- list(
+  objective = "binary",
+  metric = "binary_logloss",
+  learning_rate = 0.1,
+  num_leaves = 15
+)
+
+model_lgb <- lgb.train(
+  params = params_lgb,
+  data = dtrain_lgb,
+  nrounds = 100,
+  verbose = -1
+)
+
+prob_lgb <- predict(model_lgb, as.matrix(df_test[, features]))
+pred_lgb <- ifelse(prob_lgb > 0.5, 1, 0)
+```
+
+```{r}
+eval_glm <- eval_model(df_test$y, pred_glm)
+eval_xgb <- eval_model(df_test$y, pred_xgb)
+eval_lgb <- eval_model(df_test$y, pred_lgb)
+
+print(eval_glm)
+print(eval_xgb)
+print(eval_lgb)
+```
+
+Aplicar o modelo por todas as capitais:
+
+```{r}
+df_capitais <- data.frame(
+  uf = c(
+    "AC","AL","AP","AM","BA","CE","DF","ES","GO","MA",
+    "MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN",
+    "RS","RO","RR","SC","SP","SE","TO"
+  ),
+  geocode = c(
+    1200401, # Rio Branco
+    2704302, # Maceió
+    1600303, # Macapá
+    1302603, # Manaus
+    2927408, # Salvador
+    2304400, # Fortaleza
+    5300108, # Brasília
+    3205309, # Vitória
+    5208707, # Goiânia
+    2111300, # São Luís
+    5103403, # Cuiabá
+    5002704, # Campo Grande
+    3106200, # Belo Horizonte
+    1501402, # Belém
+    2507507, # João Pessoa
+    4106902, # Curitiba
+    2611606, # Recife
+    2211001, # Teresina
+    3304557, # Rio de Janeiro
+    2408102, # Natal
+    4314902, # Porto Alegre
+    1100205, # Porto Velho
+    1400100, # Boa Vista
+    4205407, # Florianópolis
+    3550308, # São Paulo
+    2800308, # Aracaju
+    1721000  # Palmas
+)
+) 
+
+df_capitais
+```
+
+```{r}
+
+uf = 'PR'
+geocodes = c(4108304)
+
+dados <- load_data_uf(uf)
+
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+
+
+results <- run_models_by_geocode(df_dengue, df_clima, geocodes, prop = 0.7) 
+
+results
+```
+
+```{r}
+
+library(purrr)
+
+results <- pmap_dfr(df_capitais, function(uf, geocode) {
+  
+  cat("Rodando UF:", uf, "Geocode:", geocode, "\n")
+  
+  dados <- load_data_uf(uf)
+  
+  df_dengue <- dados$dengue
+  df_clima  <- dados$clima
+  
+  res <- run_models_by_geocode(
+    df_dengue,
+    df_clima,
+    geocodes = c(geocode),  # importante: sua função espera vetor
+    prop = 0.7
+  )
+  
+  # adicionar UF no resultado
+  res$uf <- uf
+  
+  return(res)
+})
+
+results
+```
+
+```{r}
+
+cols_recall <- c("recall_base", "recall_glm", "recall_xgb", "recall_lgb")
+
+results <- results %>%
+  mutate(
+    best_model = cols_recall[max.col(select(., all_of(cols_recall)), ties.method = "first")]
+  )
+
+results
+
+```
+
+```{r}
+
+results %>% filter(best_model == 'recall_base')
+```
+
+```{r}
+results %>% filter(best_model != 'recall_base')
+```

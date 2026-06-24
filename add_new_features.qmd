@@ -1,0 +1,134 @@
+---
+title: "add_new_features"
+format: html
+editor: visual
+---
+
+## 
+
+```{r}
+library(readr)
+library(dplyr)
+library(arrow)
+
+source("./clima_model_func.R")
+
+```
+
+You can add options to executable code like this
+
+```{r}
+build_df_model_up <- function(df_dengue, df_clima, geocode) {
+
+  # ---------------- dengue ----------------
+  df_d_f <- df_dengue %>%
+    dplyr::filter(municipio_geocodigo == geocode) %>%
+    dplyr::select(data_iniSE, SE, p_rt1, Rt) %>%
+    dplyr::mutate(
+      Rt1 = factor(Rt > 1, labels = c("Rt<=1", "Rt>1"))
+    )
+
+  # ---------------- clima ----------------
+  vars_mean <- c(
+    "temp_max", "umid_max",
+    "temp_med", "umid_med",
+    "temp_min", "umid_min"
+  )
+
+  df_c_f <- df_clima %>%
+    dplyr::filter(geocode == !!geocode) %>%
+    dplyr::group_by(epiweek) %>%
+    dplyr::summarise(
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ mean(.x, na.rm = TRUE)
+      ),
+      precip_tot = sum(precip_tot, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::rename(SE = epiweek) %>%
+    dplyr::mutate(
+      temp_amp = temp_max - temp_min,
+      umid_amp = umid_max - umid_min
+    )
+
+  # ---------------- merge ----------------
+  df_model <- dplyr::left_join(df_d_f, df_c_f, by = "SE") %>%
+    dplyr::arrange(SE)
+
+  # ---------------- arredondamento ----------------
+  vars_round <- c(
+    "temp_min", "temp_med", "temp_max", "temp_amp",
+    "umid_min", "umid_med", "umid_max", "umid_amp"
+  )
+
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_round),
+        ~ round(.x, 1)
+      )
+    )
+
+  # ---------------- lags ----------------
+  vars_lag <- c(
+    "temp_min", "temp_max", "temp_amp",
+    "umid_amp", "umid_min", "umid_max"
+  )
+
+  for (v in vars_lag) {
+    for (k in 1:4) {
+      df_model[[paste0(v, "_", k)]] <-
+        dplyr::lag(df_model[[v]], k)
+    }
+  }
+
+  # ---------------- médias móveis ----------------
+  vars_mean <- c(
+    "temp_min",
+    "temp_max",
+    "temp_amp",
+    "umid_min",
+    "umid_max",
+    "umid_amp"
+  )
+  
+  df_model <- df_model %>%
+    dplyr::mutate(
+      dplyr::across(
+        dplyr::all_of(vars_mean),
+        ~ rowMeans(
+          dplyr::pick(
+            dplyr::starts_with(paste0(dplyr::cur_column(), "_"))
+          ),
+          na.rm = TRUE
+        ),
+        .names = "mean_{.col}"
+      )
+    ) %>%
+    tidyr::drop_na()
+
+  return(df_model)
+}
+```
+
+Teste:\
+
+```{r}
+
+uf <- "SC"
+geocode <- 4205407
+
+dados <- load_data_uf(uf)
+
+df_dengue <- dados$dengue
+df_clima  <- dados$clima
+
+df_model <- build_df_model_up(df_dengue, df_clima, geocode)
+
+df_model$week <- as.numeric(substr(df_model$SE, 5, 6))
+
+
+head(df_model)
+
+```

@@ -1,0 +1,101 @@
+---
+title: "run_all_cap"
+format: html
+editor: visual
+---
+
+```{r}
+
+library(readr)
+library(dplyr)
+library(arrow)
+library(ggplot2)
+library(partykit)
+library(Hmisc)
+library(xgboost)
+library(lightgbm)
+library(purrr)
+
+
+source("parameters/ctree_aux_fun.R")
+source("clima_model_func.R")
+```
+
+```{r}
+df_capitais <- data.frame(
+  uf = c(
+    "AC","AL","AP","AM","BA","CE","DF","ES","GO","MA",
+    "MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN",
+    "RS","RO","RR","SC","SP","SE","TO"
+  ),
+  geocode = c(
+    1200401, # Rio Branco
+    2704302, # Maceió
+    1600303, # Macapá
+    1302603, # Manaus
+    2927408, # Salvador
+    2304400, # Fortaleza
+    5300108, # Brasília
+    3205309, # Vitória
+    5208707, # Goiânia
+    2111300, # São Luís
+    5103403, # Cuiabá
+    5002704, # Campo Grande
+    3106200, # Belo Horizonte
+    1501402, # Belém
+    2507507, # João Pessoa
+    4106902, # Curitiba
+    2611606, # Recife
+    2211001, # Teresina
+    3304557, # Rio de Janeiro
+    2408102, # Natal
+    4314902, # Porto Alegre
+    1100205, # Porto Velho
+    1400100, # Boa Vista
+    4205407, # Florianópolis
+    3550308, # São Paulo
+    2800308, # Aracaju
+    1721000  # Palmas
+)
+) 
+
+df_capitais
+```
+
+```{r}
+
+results <- pmap_dfr(df_capitais, function(uf, geocode) {
+  
+  cat("Rodando UF:", uf, "Geocode:", geocode, "\n")
+  
+  dados <- load_data_uf(uf)
+  
+  df_dengue <- dados$dengue
+  df_clima  <- dados$clima
+  df_clima_ref <- dados$clima_ref
+  
+  #res <- run_models_by_geocode(
+  #  df_dengue,
+  #  df_clima,
+  #  df_clima_ref, 
+  #  geocodes = c(geocode),  # importante: sua função espera vetor
+  #  prop = 0.7, cut_corr = T
+  #)
+  
+  #res <- run_models_by_geocode_base(df_dengue, df_clima, geocodes = c(geocode), prop=0.7) 
+  res <- run_models_by_geocode(df_dengue, df_clima, df_clima_ref, geocodes = c(geocode), prop=0.7, cut_corr = TRUE) 
+
+  
+  # adicionar UF no resultado
+  res$uf <- uf
+  
+  return(res)
+})
+
+results
+
+```
+
+```{r}
+write.csv(results, "results/results_up_2.csv", row.names = FALSE)
+```
